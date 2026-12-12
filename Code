@@ -1,0 +1,849 @@
+from __future__ import annotations
+
+import copy
+import json
+import operator
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+
+
+class DatabaseError(Exception):
+    """Base exception for database engine errors."""
+
+
+class SchemaError(DatabaseError):
+    """Raised for invalid table or column definitions."""
+
+
+class ExecutionError(DatabaseError):
+    """Raised for invalid queries or runtime execution issues."""
+
+
+COMPARISON_OPS: Dict[str, Callable[[Any, Any], bool]] = {
+    "=": operator.eq,
+    "==": operator.eq,
+    "!=": operator.ne,
+    "<>": operator.ne,
+    "<": operator.lt,
+    "<=": operator.le,
+    ">": operator.gt,
+    ">=": operator.ge,
+}
+
+
+@dataclass
+class ColumnDef:
+    name: str
+    col_type: str
+    nullable: bool = True
+    primary_key: bool = False
+    unique: bool = False
+    default: Any = None
+
+    def coerce(self, value: Any) -> Any:
+        if value is None:
+            if not self.nullable and not self.primary_key:
+                raise ExecutionError(f"Column '{self.name}' cannot be NULL.")
+            return None
+
+        t = self.col_type.upper()
+        try:
+            if t in ("INT", "INTEGER"):
+                if isinstance(value, bool):
+                    return int(value)
+                return int(value)
+            if t in ("FLOAT", "REAL", "DOUBLE"):
+                return float(value)
+            if t in ("BOOL", "BOOLEAN"):
+                if isinstance(value, bool):
+                    return value
+                if isinstance(value, str):
+                    lowered = value.strip().lower()
+                    if lowered in ("true", "1", "yes"):
+                        return True
+                    if lowered in ("false", "0", "no"):
+                        return False
+                return bool(value)
+            if t in ("TEXT", "VARCHAR", "STRING"):
+                return str(value)
+            if t == "JSON":
+                if isinstance(value, str):
+                    return json.loads(value)
+                return copy.deepcopy(value)
+        except Exception as exc:
+            raise ExecutionError(
+                f"Cannot coerce value {value!r} to {self.col_type} for column '{self.name}'."
+            ) from exc
+
+        raise SchemaError(f"Unsupported column type '{self.col_type}'.")
+
+
+@dataclass
+class Condition:
+    column: str
+    op: str
+    value: Any
+
+    def evaluate(self, row: Dict[str, Any]) -> bool:
+        if self.column not in row:
+            raise ExecutionError(f"Unknown column '{self.column}' in filter.")
+        left = row[self.column]
+        right = self.value
+        if left is None or right is None:
+            return False
+        fn = COMPARISON_OPS.get(self.op)
+        if fn is None:
+            raise ExecutionError(f"Unsupported operator '{self.op}'.")
+        return fn(left, right)
+
+
+@dataclass
+class Table:
+    name: str
+    columns: List[ColumnDef]
+    rows: List[Dict[str, Any]] = field(default_factory=list)
+    indexes: Dict[str, Dict[Any, List[int]]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self._col_map: Dict[str, ColumnDef] = {c.name: c for c in self.columns}
+        if len(self._col_map) != len(self.columns):
+            raise SchemaError(f"Duplicate column names in table '{self.name}'.")
+        for col in self.columns:
+            if col.primary_key or col.unique:
+                self.create_index(col.name)
+
+    def create_index(self, column_name: str) -> None:
+        if column_name not in self._col_map:
+            raise SchemaError(f"Cannot index unknown column '{column_name}'.")
+        idx: Dict[Any, List[int]] = {}
+        for row_idx, row in enumerate(self.rows):
+            val = row.get(column_name)
+            idx.setdefault(val, []).append(row_idx)
+        self.indexes[column_name] = idx
+
+    def rebuild_indexes(self) -> None:
+        indexed_cols = list(self.indexes.keys())
+        self.indexes.clear()
+        for col_name in indexed_cols:
+            self.create_index(col_name)
+
+    def _validate_and_build_row(self, raw_values: Dict[str, Any]) -> Dict[str, Any]:
+        for key in raw_values:
+            if key not in self._col_map:
+                raise ExecutionError(f"Unknown column '{key}' for table '{self.name}'.")
+
+        built: Dict[str, Any] = {}
+        for col in self.columns:
+            if col.name in raw_values:
+                val = col.coerce(raw_values[col.name])
+            elif col.default is not None:
+                val = col.coerce(copy.deepcopy(col.default))
+            else:
+                val = col.coerce(None)
+
+            if col.primary_key and val is None:
+                raise ExecutionError(f"Primary key '{col.name}' cannot be NULL.")
+
+            if col.primary_key or col.unique:
+                existing_idx = self.indexes.get(col.name, {})
+                if val in existing_idx and len(existing_idx[val]) > 0:
+                    raise ExecutionError(
+                        f"Unique constraint violation on '{self.name}.{col.name}' for value {val!r}."
+                    )
+
+            built[col.name] = val
+        return built
+
+    def insert(self, raw_values: Dict[str, Any]) -> Dict[str, Any]:
+        row = self._validate_and_build_row(raw_values)
+        row_pos = len(self.rows)
+        self.rows.append(row)
+        for col_name, idx in self.indexes.items():
+            idx.setdefault(row[col_name], []).append(row_pos)
+        return copy.deepcopy(row)
+
+    def select_rows(
+        self,
+        where: Optional[List[Condition]] = None,
+        order_by: Optional[Tuple[str, bool]] = None,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        conditions = where or []
+        candidate_indices: Optional[List[int]] = None
+
+        for cond in conditions:
+            if cond.op in ("=", "==") and cond.column in self.indexes:
+                matched = self.indexes[cond.column].get(cond.value, [])
+                if candidate_indices is None:
+                    candidate_indices = list(matched)
+                else:
+                    matched_set = set(matched)
+                    candidate_indices = [i for i in candidate_indices if i in matched_set]
+
+        if candidate_indices is None:
+            pool = [r for r in self.rows if all(c.evaluate(r) for c in conditions)]
+        else:
+            pool = [
+                self.rows[i]
+                for i in candidate_indices
+                if 0 <= i < len(self.rows) and all(c.evaluate(self.rows[i]) for c in conditions)
+            ]
+
+        result = [copy.deepcopy(r) for r in pool]
+
+        if order_by is not None:
+            sort_col, descending = order_by
+            if sort_col not in self._col_map:
+                raise ExecutionError(f"Unknown ORDER BY column '{sort_col}'.")
+            result.sort(
+                key=lambda r: (r[sort_col] is None, r[sort_col]),
+                reverse=descending,
+            )
+
+        if offset > 0:
+            result = result[offset:]
+        if limit is not None:
+            result = result[: max(0, limit)]
+
+        return result
+
+    def update_rows(
+        self,
+        updates: Dict[str, Any],
+        where: Optional[List[Condition]] = None,
+    ) -> int:
+        for key in updates:
+            if key not in self._col_map:
+                raise ExecutionError(f"Unknown column '{key}' in UPDATE.")
+
+        conditions = where or []
+        updated_count = 0
+
+        for row_idx, row in enumerate(self.rows):
+            if not all(c.evaluate(row) for c in conditions):
+                continue
+
+            proposed = dict(row)
+            for key, raw_val in updates.items():
+                col = self._col_map[key]
+                coerced = col.coerce(raw_val)
+                if (col.primary_key or col.unique) and coerced != row[key]:
+                    idx = self.indexes.get(key, {})
+                    owners = [i for i in idx.get(coerced, []) if i != row_idx]
+                    if owners:
+                        raise ExecutionError(
+                            f"Unique constraint violation on '{self.name}.{key}' for value {coerced!r}."
+                        )
+                proposed[key] = coerced
+
+            self.rows[row_idx] = proposed
+            updated_count += 1
+
+        if updated_count > 0:
+            self.rebuild_indexes()
+        return updated_count
+
+    def delete_rows(self, where: Optional[List[Condition]] = None) -> int:
+        conditions = where or []
+        if not conditions:
+            count = len(self.rows)
+            self.rows.clear()
+            self.rebuild_indexes()
+            return count
+
+        kept: List[Dict[str, Any]] = []
+        deleted = 0
+        for row in self.rows:
+            if all(c.evaluate(row) for c in conditions):
+                deleted += 1
+            else:
+                kept.append(row)
+
+        if deleted > 0:
+            self.rows = kept
+            self.rebuild_indexes()
+        return deleted
+
+
+class QueryParser:
+    """Lightweight SQL-like parser supporting CREATE TABLE, INSERT, SELECT, UPDATE, DELETE."""
+
+    TOKEN_RE = re.compile(
+        r"\s*(?:"
+        r"(?P<STR>'(?:''|[^'])*'|\"(?:\\\"|[^\"])*\")"
+        r"|(?P<NUM>-?\d+(?:\.\d+)?)"
+        r"|(?P<OP><=|>=|!=|<>|==|=|<|>)"
+        r"|(?P<SYM>[(),.*;])"
+        r"|(?P<WORD>[A-Za-z_][A-Za-z0-9_]*)"
+        r")"
+    )
+
+    @classmethod
+    def tokenize(cls, sql: str) -> List[Tuple[str, str]]:
+        tokens: List[Tuple[str, str]] = []
+        pos = 0
+        length = len(sql)
+        while pos < length:
+            match = cls.TOKEN_RE.match(sql, pos)
+            if not match:
+                raise ExecutionError(f"Syntax error near character {pos}: {sql[pos:pos+20]!r}")
+            kind = match.lastgroup or "WORD"
+            text = match.group(kind)
+            if kind == "STR":
+                quote = text[0]
+                inner = text[1:-1]
+                if quote == "'":
+                    inner = inner.replace("''", "'")
+                else:
+                    inner = inner.replace('\\"', '"')
+                tokens.append(("STR", inner))
+            elif kind == "NUM":
+                tokens.append(("NUM", text))
+            elif kind == "OP":
+                tokens.append(("OP", text))
+            elif kind == "SYM":
+                tokens.append(("SYM", text))
+            else:
+                tokens.append(("WORD", text))
+            pos = match.end()
+        if tokens and tokens[-1] == ("SYM", ";"):
+            tokens.pop()
+        return tokens
+
+    @staticmethod
+    def _parse_literal(tok: Tuple[str, str]) -> Any:
+        kind, val = tok
+        if kind == "STR":
+            return val
+        if kind == "NUM":
+            return float(val) if "." in val else int(val)
+        if kind == "WORD":
+            upper = val.upper()
+            if upper == "NULL":
+                return None
+            if upper == "TRUE":
+                return True
+            if upper == "FALSE":
+                return False
+            return val
+        raise ExecutionError(f"Unexpected literal token: {tok!r}")
+
+    def parse(self, sql: str) -> Dict[str, Any]:
+        tokens = self.tokenize(sql)
+        if not tokens:
+            raise ExecutionError("Empty query.")
+        cmd = tokens[0][1].upper()
+        if cmd == "CREATE":
+            return self._parse_create(tokens)
+        if cmd == "INSERT":
+            return self._parse_insert(tokens)
+        if cmd == "SELECT":
+            return self._parse_select(tokens)
+        if cmd == "UPDATE":
+            return self._parse_update(tokens)
+        if cmd == "DELETE":
+            return self._parse_delete(tokens)
+        raise ExecutionError(f"Unsupported SQL command '{cmd}'.")
+
+    def _parse_create(self, tokens: List[Tuple[str, str]]) -> Dict[str, Any]:
+        if len(tokens) < 5 or tokens[1][1].upper() != "TABLE":
+            raise ExecutionError("Expected CREATE TABLE <name> (...).")
+        table_name = tokens[2][1]
+        if tokens[3] != ("SYM", "(") or tokens[-1] != ("SYM", ")"):
+            raise ExecutionError("Column definitions must be enclosed in parentheses.")
+
+        inner = tokens[4:-1]
+        col_defs: List[ColumnDef] = []
+        current_group: List[Tuple[str, str]] = []
+
+        for tok in inner:
+            if tok == ("SYM", ","):
+                col_defs.append(self._parse_column_def(current_group))
+                current_group = []
+            else:
+                current_group.append(tok)
+        if current_group:
+            col_defs.append(self._parse_column_def(current_group))
+
+        return {"action": "CREATE_TABLE", "table": table_name, "columns": col_defs}
+
+    def _parse_column_def(self, group: List[Tuple[str, str]]) -> ColumnDef:
+        if len(group) < 2:
+            raise ExecutionError("Invalid column definition.")
+        col_name = group[0][1]
+        col_type = group[1][1].upper()
+        nullable = True
+        primary_key = False
+        unique = False
+        default_val: Any = None
+
+        i = 2
+        while i < len(group):
+            w = group[i][1].upper()
+            if w == "PRIMARY" and i + 1 < len(group) and group[i + 1][1].upper() == "KEY":
+                primary_key = True
+                nullable = False
+                i += 2
+            elif w == "UNIQUE":
+                unique = True
+                i += 1
+            elif w == "NOT" and i + 1 < len(group) and group[i + 1][1].upper() == "NULL":
+                nullable = False
+                i += 2
+            elif w == "DEFAULT" and i + 1 < len(group):
+                default_val = self._parse_literal(group[i + 1])
+                i += 2
+            else:
+                raise ExecutionError(f"Unexpected column constraint token: {group[i]!r}")
+
+        return ColumnDef(
+            name=col_name,
+            col_type=col_type,
+            nullable=nullable,
+            primary_key=primary_key,
+            unique=unique,
+            default=default_val,
+        )
+
+    def _parse_insert(self, tokens: List[Tuple[str, str]]) -> Dict[str, Any]:
+        if len(tokens) < 6 or tokens[1][1].upper() != "INTO":
+            raise ExecutionError("Expected INSERT INTO <table> (...) VALUES (...).")
+        table_name = tokens[2][1]
+        idx = 3
+        columns: Optional[List[str]] = None
+
+        if tokens[idx] == ("SYM", "("):
+            columns = []
+            idx += 1
+            while idx < len(tokens) and tokens[idx] != ("SYM", ")"):
+                if tokens[idx] != ("SYM", ","):
+                    columns.append(tokens[idx][1])
+                idx += 1
+            if idx >= len(tokens) or tokens[idx] != ("SYM", ")"):
+                raise ExecutionError("Unclosed column list in INSERT.")
+            idx += 1
+
+        if idx >= len(tokens) or tokens[idx][1].upper() != "VALUES":
+            raise ExecutionError("Expected VALUES keyword in INSERT.")
+        idx += 1
+
+        if idx >= len(tokens) or tokens[idx] != ("SYM", "("):
+            raise ExecutionError("Expected '(' before VALUES list.")
+        idx += 1
+
+        values: List[Any] = []
+        while idx < len(tokens) and tokens[idx] != ("SYM", ")"):
+            if tokens[idx] == ("SYM", ","):
+                idx += 1
+                continue
+            values.append(self._parse_literal(tokens[idx]))
+            idx += 1
+
+        if idx >= len(tokens) or tokens[idx] != ("SYM", ")"):
+            raise ExecutionError("Unclosed VALUES list in INSERT.")
+
+        return {
+            "action": "INSERT",
+            "table": table_name,
+            "columns": columns,
+            "values": values,
+        }
+
+    def _parse_where(
+        self, tokens: List[Tuple[str, str]], start_idx: int
+    ) -> Tuple[List[Condition], int]:
+        conditions: List[Condition] = []
+        clauses = {"GROUP", "ORDER", "LIMIT", "OFFSET"}
+        idx = start_idx
+
+        while idx < len(tokens):
+            word_upper = tokens[idx][1].upper()
+            if word_upper in clauses:
+                break
+            if word_upper == "AND":
+                idx += 1
+                continue
+            if idx + 2 >= len(tokens):
+                raise ExecutionError("Incomplete WHERE condition.")
+            col = tokens[idx][1]
+            op = tokens[idx + 1][1]
+            val = self._parse_literal(tokens[idx + 2])
+            conditions.append(Condition(column=col, op=op, value=val))
+            idx += 3
+
+        return conditions, idx
+
+    def _parse_select(self, tokens: List[Tuple[str, str]]) -> Dict[str, Any]:
+        idx = 1
+        select_cols: List[str] = []
+        while idx < len(tokens) and tokens[idx][1].upper() != "FROM":
+            if tokens[idx] != ("SYM", ","):
+                select_cols.append(tokens[idx][1])
+            idx += 1
+
+        if not select_cols or idx >= len(tokens) or tokens[idx][1].upper() != "FROM":
+            raise ExecutionError("Expected SELECT <cols> FROM <table>.")
+        idx += 1
+        if idx >= len(tokens):
+            raise ExecutionError("Missing table name after FROM.")
+        table_name = tokens[idx][1]
+        idx += 1
+
+        join_spec: Optional[Dict[str, str]] = None
+        if idx < len(tokens) and tokens[idx][1].upper() in ("JOIN", "INNER"):
+            if tokens[idx][1].upper() == "INNER":
+                idx += 1
+            if idx >= len(tokens) or tokens[idx][1].upper() != "JOIN":
+                raise ExecutionError("Expected JOIN keyword.")
+            idx += 1
+            join_table = tokens[idx][1]
+            idx += 1
+            if idx >= len(tokens) or tokens[idx][1].upper() != "ON":
+                raise ExecutionError("Expected ON clause in JOIN.")
+            idx += 1
+            left_ref = tokens[idx][1]
+            if idx + 1 < len(tokens) and tokens[idx + 1] == ("SYM", "."):
+                left_ref = f"{tokens[idx][1]}.{tokens[idx+2][1]}"
+                idx += 3
+            else:
+                idx += 1
+            if idx >= len(tokens) or tokens[idx][0] != "OP" or tokens[idx][1] != "=":
+                raise ExecutionError("Expected '=' in JOIN ON clause.")
+            idx += 1
+            right_ref = tokens[idx][1]
+            if idx + 1 < len(tokens) and tokens[idx + 1] == ("SYM", "."):
+                right_ref = f"{tokens[idx][1]}.{tokens[idx+2][1]}"
+                idx += 3
+            else:
+                idx += 1
+            join_spec = {"table": join_table, "left": left_ref, "right": right_ref}
+
+        where_conds: List[Condition] = []
+        if idx < len(tokens) and tokens[idx][1].upper() == "WHERE":
+            idx += 1
+            where_conds, idx = self._parse_where(tokens, idx)
+
+        order_by: Optional[Tuple[str, bool]] = None
+        if idx < len(tokens) and tokens[idx][1].upper() == "ORDER":
+            idx += 1
+            if idx >= len(tokens) or tokens[idx][1].upper() != "BY":
+                raise ExecutionError("Expected BY after ORDER.")
+            idx += 1
+            order_col = tokens[idx][1]
+            idx += 1
+            descending = False
+            if idx < len(tokens) and tokens[idx][1].upper() in ("ASC", "DESC"):
+                descending = tokens[idx][1].upper() == "DESC"
+                idx += 1
+            order_by = (order_col, descending)
+
+        limit: Optional[int] = None
+        if idx < len(tokens) and tokens[idx][1].upper() == "LIMIT":
+            idx += 1
+            limit = int(tokens[idx][1])
+            idx += 1
+
+        offset = 0
+        if idx < len(tokens) and tokens[idx][1].upper() == "OFFSET":
+            idx += 1
+            offset = int(tokens[idx][1])
+            idx += 1
+
+        return {
+            "action": "SELECT",
+            "columns": select_cols,
+            "table": table_name,
+            "join": join_spec,
+            "where": where_conds,
+            "order_by": order_by,
+            "limit": limit,
+            "offset": offset,
+        }
+
+    def _parse_update(self, tokens: List[Tuple[str, str]]) -> Dict[str, Any]:
+        if len(tokens) < 6 or tokens[2][1].upper() != "SET":
+            raise ExecutionError("Expected UPDATE <table> SET <col>=<val> [WHERE ...].")
+        table_name = tokens[1][1]
+        idx = 3
+        updates: Dict[str, Any] = {}
+
+        while idx < len(tokens) and tokens[idx][1].upper() != "WHERE":
+            if tokens[idx] == ("SYM", ","):
+                idx += 1
+                continue
+            col = tokens[idx][1]
+            if idx + 2 >= len(tokens) or tokens[idx + 1][1] != "=":
+                raise ExecutionError("Expected '=' in SET assignment.")
+            val = self._parse_literal(tokens[idx + 2])
+            updates[col] = val
+            idx += 3
+
+        where_conds: List[Condition] = []
+        if idx < len(tokens) and tokens[idx][1].upper() == "WHERE":
+            idx += 1
+            where_conds, _ = self._parse_where(tokens, idx)
+
+        return {
+            "action": "UPDATE",
+            "table": table_name,
+            "updates": updates,
+            "where": where_conds,
+        }
+
+    def _parse_delete(self, tokens: List[Tuple[str, str]]) -> Dict[str, Any]:
+        if len(tokens) < 3 or tokens[1][1].upper() != "FROM":
+            raise ExecutionError("Expected DELETE FROM <table> [WHERE ...].")
+        table_name = tokens[2][1]
+        idx = 3
+        where_conds: List[Condition] = []
+        if idx < len(tokens) and tokens[idx][1].upper() == "WHERE":
+            idx += 1
+            where_conds, _ = self._parse_where(tokens, idx)
+        return {"action": "DELETE", "table": table_name, "where": where_conds}
+
+
+class DatabaseEngine:
+    """In-memory relational database engine with transaction snapshots and audit logging."""
+
+    def __init__(self, name: str = "default_db") -> None:
+        self.name = name
+        self.tables: Dict[str, Table] = {}
+        self.parser = QueryParser()
+        self._tx_snapshot: Optional[Dict[str, Table]] = None
+        self.audit_log: List[Dict[str, Any]] = []
+
+    def begin_transaction(self) -> None:
+        if self._tx_snapshot is not None:
+            raise ExecutionError("A transaction is already active.")
+        self._tx_snapshot = copy.deepcopy(self.tables)
+
+    def commit(self) -> None:
+        if self._tx_snapshot is None:
+            raise ExecutionError("No active transaction to commit.")
+        self._tx_snapshot = None
+
+    def rollback(self) -> None:
+        if self._tx_snapshot is None:
+            raise ExecutionError("No active transaction to rollback.")
+        self.tables = self._tx_snapshot
+        self._tx_snapshot = None
+
+    def _get_table(self, table_name: str) -> Table:
+        if table_name not in self.tables:
+            raise ExecutionError(f"Table '{table_name}' does not exist.")
+        return self.tables[table_name]
+
+    def execute(self, sql: str) -> Any:
+        started = time.perf_counter()
+        plan = self.parser.parse(sql)
+        action = plan["action"]
+
+        try:
+            if action == "CREATE_TABLE":
+                tname = plan["table"]
+                if tname in self.tables:
+                    raise SchemaError(f"Table '{tname}' already exists.")
+                tbl = Table(name=tname, columns=plan["columns"])
+                self.tables[tname] = tbl
+                outcome: Any = f"Table '{tname}' created."
+
+            elif action == "INSERT":
+                tbl = self._get_table(plan["table"])
+                cols = plan["columns"]
+                vals = plan["values"]
+                if cols is None:
+                    if len(vals) != len(tbl.columns):
+                        raise ExecutionError(
+                            f"Expected {len(tbl.columns)} values, got {len(vals)}."
+                        )
+                    payload = {tbl.columns[i].name: vals[i] for i in range(len(vals))}
+                else:
+                    if len(cols) != len(vals):
+                        raise ExecutionError("Column count does not match value count.")
+                    payload = dict(zip(cols, vals))
+                outcome = tbl.insert(payload)
+
+            elif action == "SELECT":
+                outcome = self._exec_select(plan)
+
+            elif action == "UPDATE":
+                tbl = self._get_table(plan["table"])
+                outcome = tbl.update_rows(plan["updates"], plan["where"])
+
+            elif action == "DELETE":
+                tbl = self._get_table(plan["table"])
+                outcome = tbl.delete_rows(plan["where"])
+
+            else:
+                raise ExecutionError(f"Unhandled action '{action}'.")
+
+        except Exception as exc:
+            self.audit_log.append(
+                {
+                    "sql": sql,
+                    "status": "ERROR",
+                    "error": str(exc),
+                    "elapsed_ms": round((time.perf_counter() - started) * 1000, 3),
+                }
+            )
+            raise
+
+        self.audit_log.append(
+            {
+                "sql": sql,
+                "status": "OK",
+                "elapsed_ms": round((time.perf_counter() - started) * 1000, 3),
+            }
+        )
+        return outcome
+
+    def _exec_select(self, plan: Dict[str, Any]) -> List[Dict[str, Any]]:
+        left_tbl = self._get_table(plan["table"])
+        join_spec = plan.get("join")
+
+        if join_spec is None:
+            rows = left_tbl.select_rows(
+                where=plan["where"],
+                order_by=plan["order_by"],
+                limit=plan["limit"],
+                offset=plan["offset"],
+            )
+        else:
+            right_tbl = self._get_table(join_spec["table"])
+            left_key = join_spec["left"].split(".")[-1]
+            right_key = join_spec["right"].split(".")[-1]
+
+            right_lookup: Dict[Any, List[Dict[str, Any]]] = {}
+            for r_row in right_tbl.rows:
+                right_lookup.setdefault(r_row.get(right_key), []).append(r_row)
+
+            joined: List[Dict[str, Any]] = []
+            for l_row in left_tbl.rows:
+                matches = right_lookup.get(l_row.get(left_key), [])
+                for r_row in matches:
+                    merged: Dict[str, Any] = {}
+                    for k, v in l_row.items():
+                        merged[k] = v
+                        merged[f"{left_tbl.name}.{k}"] = v
+                    for k, v in r_row.items():
+                        if k not in merged:
+                            merged[k] = v
+                        merged[f"{right_tbl.name}.{k}"] = v
+                    joined.append(merged)
+
+            where_conds: List[Condition] = plan.get("where") or []
+            rows = [r for r in joined if all(c.evaluate(r) for c in where_conds)]
+
+            if plan.get("order_by"):
+                sort_col, desc = plan["order_by"]
+                rows.sort(key=lambda r: (r.get(sort_col) is None, r.get(sort_col)), reverse=desc)
+
+            offset = plan.get("offset", 0)
+            limit = plan.get("limit")
+            if offset > 0:
+                rows = rows[offset:]
+            if limit is not None:
+                rows = rows[: max(0, limit)]
+
+        req_cols: List[str] = plan["columns"]
+        if req_cols == ["*"]:
+            return [{k: v for k, v in r.items() if "." not in k} for r in rows]
+
+        projected: List[Dict[str, Any]] = []
+        for r in rows:
+            item: Dict[str, Any] = {}
+            for c in req_cols:
+                if c in r:
+                    item[c] = r[c]
+                else:
+                    short = c.split(".")[-1]
+                    if short in r:
+                        item[short] = r[short]
+                    else:
+                        raise ExecutionError(f"Column '{c}' not found in result set.")
+            projected.append(item)
+        return projected
+
+    def dump_json(self) -> str:
+        snapshot = {
+            tname: {
+                "columns": [c.__dict__ for c in tbl.columns],
+                "rows": tbl.rows,
+            }
+            for tname, tbl in self.tables.items()
+        }
+        return json.dumps(snapshot, indent=2, default=str)
+
+
+def run_demo() -> None:
+    db = DatabaseEngine("storefront_demo")
+
+    db.execute(
+        """
+        CREATE TABLE users (
+            id INT PRIMARY KEY,
+            username TEXT UNIQUE NOT NULL,
+            country TEXT DEFAULT 'MY',
+            active BOOL DEFAULT TRUE
+        );
+        """
+    )
+
+    db.execute(
+        """
+        CREATE TABLE orders (
+            order_id INT PRIMARY KEY,
+            user_id INT NOT NULL,
+            amount FLOAT NOT NULL,
+            status TEXT DEFAULT 'PAID'
+        );
+        """
+    )
+
+    seed_users = [
+        "INSERT INTO users (id, username, country, active) VALUES (1, 'arian', 'MY', TRUE);",
+        "INSERT INTO users (id, username, country, active) VALUES (2, 'nadia', 'SG', TRUE);",
+        "INSERT INTO users (id, username, country, active) VALUES (3, 'tariq', 'MY', FALSE);",
+    ]
+    for stmt in seed_users:
+        db.execute(stmt)
+
+    seed_orders = [
+        "INSERT INTO orders VALUES (101, 1, 149.50, 'PAID');",
+        "INSERT INTO orders VALUES (102, 1, 89.00, 'PAID');",
+        "INSERT INTO orders VALUES (103, 2, 320.00, 'SHIPPED');",
+        "INSERT INTO orders VALUES (104, 3, 45.25, 'CANCELLED');",
+    ]
+    for stmt in seed_orders:
+        db.execute(stmt)
+
+    print("Active MY users:")
+    for row in db.execute("SELECT id, username, country FROM users WHERE active = TRUE AND country = 'MY';"):
+        print(" ", row)
+
+    print("\nJoined orders (ordered by amount DESC):")
+    joined_rows = db.execute(
+        """
+        SELECT username, order_id, amount, status
+        FROM users
+        JOIN orders ON users.id = orders.user_id
+        ORDER BY amount DESC;
+        """
+    )
+    for row in joined_rows:
+        print(" ", row)
+
+    db.begin_transaction()
+    db.execute("UPDATE orders SET status = 'REFUNDED' WHERE order_id = 104;")
+    print("\nInside transaction (order 104):", db.execute("SELECT order_id, status FROM orders WHERE order_id = 104;"))
+    db.rollback()
+    print("After rollback (order 104):", db.execute("SELECT order_id, status FROM orders WHERE order_id = 104;"))
+
+    print(f"\nAudit entries recorded: {len(db.audit_log)}")
+
+
+if __name__ == "__main__":
+    run_demo()
